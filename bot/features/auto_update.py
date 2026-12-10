@@ -368,65 +368,95 @@ class AutoUpdateService:
             )
 
     async def perform_update(self) -> dict:
-        """Install only a complete, validated fast-forward of a clean checkout."""
+        """Preflight the new revision and local edits before updating the live tree."""
         import subprocess
         import sys
         import tempfile
 
         repo = Path.cwd().resolve()
         base = ["git", "-c", f"safe.directory={repo}", "-C", str(repo)]
-
         def run(*args, timeout=120):
             return subprocess.run(base + list(args), capture_output=True, text=True, timeout=timeout)
-
+        def result(message, detail=""):
+            return {"success": False, "message": message, "output": detail}
+        stash = None
+        original = None
+        updated = False
         try:
             if not (repo / ".git").exists():
-                return {"success": False, "message": "❌ Нет Git-репозитория; требуется восстановление вручную", "output": "missing .git"}
-            state = run("status", "--porcelain", "--untracked-files=no")
-            if state.returncode or state.stdout.strip():
-                return {"success": False, "message": "❌ Обновление остановлено: есть локальные изменения отслеживаемых файлов", "output": state.stdout + state.stderr}
+                return result("❌ Нет Git-репозитория; требуется восстановление вручную")
             branch = run("symbolic-ref", "--quiet", "--short", "HEAD")
             if branch.returncode or branch.stdout.strip() != GIT_BRANCH:
-                return {"success": False, "message": "❌ Обновление доступно только на ветке main", "output": branch.stderr}
+                return result("❌ Обновление доступно только на ветке main", branch.stderr)
             fetched = run("fetch", "origin", GIT_BRANCH)
             if fetched.returncode:
-                return {"success": False, "message": "❌ Не удалось получить обновление", "output": fetched.stderr}
+                return result("❌ Не удалось получить обновление", fetched.stderr)
             target = run("rev-parse", "FETCH_HEAD")
-            if target.returncode:
-                return {"success": False, "message": "❌ Не удалось определить версию обновления", "output": target.stderr}
-            commit = target.stdout.strip()
-            ancestor = run("merge-base", "--is-ancestor", "HEAD", commit)
-            if ancestor.returncode:
-                return {"success": False, "message": "❌ Локальная ветка разошлась с GitHub; требуется ручное объединение", "output": ancestor.stderr}
             head = run("rev-parse", "HEAD")
-            if head.stdout.strip() == commit:
+            if target.returncode or head.returncode:
+                return result("❌ Не удалось определить версию обновления", target.stderr + head.stderr)
+            commit, original = target.stdout.strip(), head.stdout.strip()
+            if commit == original:
                 return {"success": True, "message": "✅ Уже установлена последняя версия", "output": commit}
-
-            changed = run("diff", "--name-only", "HEAD", commit, "--", *PROTECTED_DIRS)
+            if run("merge-base", "--is-ancestor", original, commit).returncode:
+                return result("❌ Локальная ветка разошлась с GitHub; требуется ручное объединение")
+            changed = run("diff", "--name-only", original, commit, "--", *PROTECTED_DIRS)
             if changed.returncode or changed.stdout.strip():
-                return {"success": False, "message": "❌ Обновление затрагивает защищённые файлы; требуется ручная проверка", "output": changed.stdout + changed.stderr}
+                return result("❌ Обновление затрагивает защищённые файлы; требуется ручная проверка", changed.stdout + changed.stderr)
+            status = run("status", "--porcelain", "--untracked-files=no")
+            if status.returncode:
+                return result("❌ Не удалось проверить локальные изменения", status.stderr)
+            if status.stdout.strip():
+                saved = run("stash", "push", "-m", "Starvell update: local changes")
+                if saved.returncode or "No local changes to save" in saved.stdout:
+                    return result("❌ Не удалось сохранить локальные изменения", saved.stdout + saved.stderr)
+                stash = "refs/stash"
+                stash_result = run("rev-parse", "--verify", "refs/stash")
+                if stash_result.returncode:
+                    return result("❌ Не удалось найти сохранённые изменения", stash_result.stderr)
+                stash = stash_result.stdout.strip()
 
-            # Validate the exact fetched commit in an isolated worktree before touching live files.
+            # The stash is shared across worktrees; a conflicting merge never touches live files.
             with tempfile.TemporaryDirectory(prefix="starvell-update-") as temp:
                 checkout = str(Path(temp) / "checkout")
                 added = run("worktree", "add", "--detach", checkout, commit)
                 if added.returncode:
-                    return {"success": False, "message": "❌ Не удалось подготовить проверку обновления", "output": added.stderr}
+                    return result("❌ Не удалось подготовить проверку обновления", added.stderr)
                 try:
+                    if stash:
+                        applied = subprocess.run(["git", "-C", checkout, "stash", "apply", "--index", stash], capture_output=True, text=True, timeout=120)
+                        if applied.returncode:
+                            return result("❌ Локальные изменения конфликтуют с обновлением; они сохранены", applied.stdout + applied.stderr)
                     check = subprocess.run([sys.executable, "-m", "compileall", "-q", "api", "bot", "main.py", "version.py"], cwd=checkout, capture_output=True, text=True, timeout=120)
                     if check.returncode:
-                        return {"success": False, "message": "❌ Проверка обновления не пройдена", "output": check.stdout + check.stderr}
+                        return result("❌ Проверка обновления не пройдена", check.stdout + check.stderr)
                 finally:
                     run("worktree", "remove", "--force", checkout)
             merged = run("merge", "--ff-only", commit)
             if merged.returncode:
-                return {"success": False, "message": "❌ Обновление не применено", "output": merged.stdout + merged.stderr}
+                return result("❌ Обновление не применено", merged.stdout + merged.stderr)
+            updated = True
+            if stash:
+                applied = run("stash", "apply", "--index", stash)
+                if applied.returncode:
+                    # A concurrent change can invalidate preflight. Roll back to the original tree.
+                    rollback = run("reset", "--hard", original)
+                    restored = run("stash", "apply", "--index", stash) if rollback.returncode == 0 else rollback
+                    if restored.returncode == 0:
+                        stash = None
+                    return result("❌ Обновление отменено; проверьте сохранённые изменения", applied.stdout + applied.stderr + restored.stderr)
+                stash = None  # Keep the stash as a recovery backup.
             self.update_available = False
             self._notification_sent = False
-            return {"success": True, "message": "✅ Обновление установлено; необходим перезапуск", "output": merged.stdout + merged.stderr}
+            return {"success": True, "message": "✅ Обновление установлено; локальные изменения сохранены", "output": merged.stdout + merged.stderr}
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.exception("Ошибка обновления")
-            return {"success": False, "message": "❌ Ошибка при обновлении", "output": str(exc)}
+            return result("❌ Ошибка при обновлении", str(exc))
+        finally:
+            if stash and not updated:
+                restored = run("stash", "apply", "--index", stash)
+                if restored.returncode:
+                    logger.error("Не удалось восстановить локальные изменения; они сохранены в Git stash %s", stash)
 
     def get_status(self) -> dict:
         """
