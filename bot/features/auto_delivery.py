@@ -8,6 +8,7 @@ import random
 import string
 from typing import Dict, List, Optional, Tuple
 from pathlib import Path
+from datetime import datetime, timezone
 
 from bot.core.config import BotConfig, get_config_manager
 
@@ -51,6 +52,8 @@ class AutoDeliveryService:
         
         for section in sections:
             lot_name = section.replace("AutoDelivery.", "", 1)
+            if not config.get(section, "created_at", ""):
+                config.set(section, "created_at", datetime.now(timezone.utc).isoformat())
 
             enabled = config.get(section, "enabled", True)
             response_text = config.get(section, "response_text", "")
@@ -64,6 +67,7 @@ class AutoDeliveryService:
             
             lots.append({
                 "name": lot_name,
+                "created_at": config.get(section, "created_at", ""),
                 "enabled": enabled,
                 "response_text": response_text,
                 "products_file": products_file,
@@ -81,6 +85,7 @@ class AutoDeliveryService:
         config = get_config_manager()
         for key, value in {
             "enabled": True,
+            "created_at": datetime.now(timezone.utc).isoformat(),
             "response_text": response_text,
             "products_file": "",
             "disable_on_empty": False,

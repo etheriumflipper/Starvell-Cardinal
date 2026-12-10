@@ -289,6 +289,10 @@ async def main():
     
     # Фоновые задачи
     tasks = BackgroundTasks(bot, starvell, db, notifications, auto_response)
+    from bot.features.order_delivery import OrderDelivery
+    delivery_orders = OrderDelivery(auto_delivery, starvell, notifications)
+    tasks.scheduler.add_job(delivery_orders.scan, 'interval', seconds=30,
+                            id='order_delivery', max_instances=1, coalesce=True)
     tasks.start()
     
     # Уведомляем админов о запуске

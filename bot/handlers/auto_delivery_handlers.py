@@ -3,6 +3,7 @@
 """
 
 import logging
+from pathlib import Path
 from aiogram import Router, F
 from aiogram.types import CallbackQuery, Message
 from aiogram.fsm.context import FSMContext
@@ -344,7 +345,7 @@ async def process_products_file(message: Message, state: FSMContext, auto_delive
             await auto_delivery.update_lot_setting(
                 lot.get('name'),
                 'products_file',
-                None
+                ''
             )
             await message.answer(
                 "✅ Файл товаров отвязан",
@@ -352,6 +353,8 @@ async def process_products_file(message: Message, state: FSMContext, auto_delive
             )
         else:
             # Привязываем файл
+            if Path(file_name).name != file_name or file_name in ('.', '..'):
+                raise ValueError("Invalid filename")
             file_path = f"{file_name}.txt"
             
             # Проверяем наличие $product в тексте
