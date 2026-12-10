@@ -47,9 +47,6 @@ class AutoDeliveryService:
         lots = []
         
         config = get_config_manager()
-        if not config._config.has_section("AutoDelivery"):
-            return lots
-        
         sections = [s for s in config._config.sections() if s.startswith("AutoDelivery.")]
         
         for section in sections:
@@ -82,15 +79,15 @@ class AutoDeliveryService:
         section = f"AutoDelivery.{name}"
         
         config = get_config_manager()
-        if not config._config.has_section("AutoDelivery"):
-            config._config.add_section("AutoDelivery")
-        
-        BotConfig.update(f"{section}.enabled", True)
-        BotConfig.update(f"{section}.response_text", response_text)
-        BotConfig.update(f"{section}.products_file", "")
-        BotConfig.update(f"{section}.disable_on_empty", False)
-        BotConfig.update(f"{section}.disable_auto_restore", False)
-        
+        for key, value in {
+            "enabled": True,
+            "response_text": response_text,
+            "products_file": "",
+            "disable_on_empty": False,
+            "disable_auto_restore": False,
+        }.items():
+            config.set(section, key, value)
+
         logger.info(f"Добавлен лот для автовыдачи: {name}")
     
     async def delete_lot(self, name: str):
@@ -106,7 +103,7 @@ class AutoDeliveryService:
     async def update_lot_setting(self, name: str, setting: str, value):
         """Обновить настройку лота"""
         section = f"AutoDelivery.{name}"
-        BotConfig.update(f"{section}.{setting}", value)
+        get_config_manager().set(section, setting, value)
         logger.info(f"Настройка {setting} лота {name} обновлена: {value}")
     
     # ==================== Файлы товаров ====================

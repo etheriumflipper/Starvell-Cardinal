@@ -26,6 +26,8 @@ class AutoResponseService:
         # Отслеживание уже обработанных заказов
         self._confirmed_orders: Set[str] = set()
         self._reviewed_orders: Set[str] = set()
+        self._review_scan_offset = 0
+        self._review_started_at = datetime.now(timezone.utc)
         
     async def start(self):
         """Запуск сервиса"""
@@ -96,9 +98,16 @@ class AutoResponseService:
                     await self._check_order_confirmation(order)
                 
                 # Проверяем ответ на отзыв
-                if review_response_enabled:
-                    await self._check_review_response(order)
-                    
+            if review_response_enabled:
+                # Limit detail requests per cycle; rotate across completed orders.
+                candidates = [o for o in orders if str(o.get("status", "")).upper() == "COMPLETED" and o.get("id") not in self._reviewed_orders]
+                if candidates:
+                    start = self._review_scan_offset % len(candidates)
+                    batch = (candidates[start:] + candidates[:start])[:10]
+                    self._review_scan_offset = start + len(batch)
+                    for order in batch:
+                        await self._check_review_response(order)
+
         except Exception as e:
             logger.error(f"Ошибка при проверке автоответов: {e}", exc_info=True)
             
@@ -199,11 +208,6 @@ class AutoResponseService:
         """
         order_id = order.get("id")
         
-        # Есть ли намёк на отзыв в списке заказов
-        review_hint = order.get("review")
-        if not review_hint:
-            return
-        
         # Проверяем, не отправляли ли уже ответ
         if order_id in self._reviewed_orders:
             return
@@ -232,8 +236,21 @@ class AutoResponseService:
                 return
 
             review_id = str(review.get("id"))
-            if review.get("sellerReply") or review.get("seller_reply"):
+            if review.get("reviewResponse") or review.get("sellerReply") or review.get("seller_reply"):
                 logger.info(f"⏭ Заказ {order_id[:8]}: ответ на отзыв уже есть")
+                self._reviewed_orders.add(order_id)
+                return
+
+            # Do not publish a backlog of old unanswered reviews on startup.
+            created_at = review.get("createdAt")
+            try:
+                created = datetime.fromisoformat(str(created_at).replace("Z", "+00:00"))
+                if created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+            except (TypeError, ValueError):
+                logger.warning("Пропущен отзыв без корректной даты: %s", review_id)
+                return
+            if created < self._review_started_at:
                 self._reviewed_orders.add(order_id)
                 return
 

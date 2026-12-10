@@ -368,402 +368,66 @@ class AutoUpdateService:
             )
 
     async def perform_update(self) -> dict:
-        """
-        Выполнить обновление (pull из git)
-        Защищённые папки: configs, storage, logs, plugins, docs
-        
-        Returns:
-            dict с результатом: {"success": bool, "message": str, "output": str}
-        """
+        """Install only a complete, validated fast-forward of a clean checkout."""
+        import subprocess
+        import sys
+        import tempfile
+
+        repo = Path.cwd().resolve()
+        base = ["git", "-c", f"safe.directory={repo}", "-C", str(repo)]
+
+        def run(*args, timeout=120):
+            return subprocess.run(base + list(args), capture_output=True, text=True, timeout=timeout)
+
         try:
-            logger.info("🔄 Начинаю безопасное обновление...")
-            
-            import subprocess
-            repo_path = Path.cwd().resolve()
-            repo_dir = str(repo_path).replace("\\", "/")
+            if not (repo / ".git").exists():
+                return {"success": False, "message": "❌ Нет Git-репозитория; требуется восстановление вручную", "output": "missing .git"}
+            state = run("status", "--porcelain", "--untracked-files=no")
+            if state.returncode or state.stdout.strip():
+                return {"success": False, "message": "❌ Обновление остановлено: есть локальные изменения отслеживаемых файлов", "output": state.stdout + state.stderr}
+            branch = run("symbolic-ref", "--quiet", "--short", "HEAD")
+            if branch.returncode or branch.stdout.strip() != GIT_BRANCH:
+                return {"success": False, "message": "❌ Обновление доступно только на ветке main", "output": branch.stderr}
+            fetched = run("fetch", "origin", GIT_BRANCH)
+            if fetched.returncode:
+                return {"success": False, "message": "❌ Не удалось получить обновление", "output": fetched.stderr}
+            target = run("rev-parse", "FETCH_HEAD")
+            if target.returncode:
+                return {"success": False, "message": "❌ Не удалось определить версию обновления", "output": target.stderr}
+            commit = target.stdout.strip()
+            ancestor = run("merge-base", "--is-ancestor", "HEAD", commit)
+            if ancestor.returncode:
+                return {"success": False, "message": "❌ Локальная ветка разошлась с GitHub; требуется ручное объединение", "output": ancestor.stderr}
+            head = run("rev-parse", "HEAD")
+            if head.stdout.strip() == commit:
+                return {"success": True, "message": "✅ Уже установлена последняя версия", "output": commit}
 
-            def git_cmd(*args: str) -> list[str]:
-                return [
-                    "git",
-                    "-c", f"safe.directory={repo_dir}",
-                    "-c", "user.name=Starvell Cardinal",
-                    "-c", "user.email=cardinal@starvell.local",
-                    *args,
-                ]
+            changed = run("diff", "--name-only", "HEAD", commit, "--", *PROTECTED_DIRS)
+            if changed.returncode or changed.stdout.strip():
+                return {"success": False, "message": "❌ Обновление затрагивает защищённые файлы; требуется ручная проверка", "output": changed.stdout + changed.stderr}
 
-            if not (repo_path / ".git").exists():
-                # Синхронно: на Python 3.8 нет asyncio.to_thread
-                repaired, repair_error = self._repair_git_repository_sync(repo_path)
-                if not repaired:
-                    return {
-                        "success": False,
-                        "message": (
-                            "❌ Это не Git репозиторий!\n\n"
-                            f"{repair_error}\n\n"
-                            "Чаще всего бот установлен через zip или install.sh без git.\n"
-                            "Запусти на сервере:\n"
-                            "<code>cd /opt/starvell-cardinal\n"
-                            "python fix_git_repo.py</code>"
-                        ),
-                        "output": repair_error or "Директория .git не найдена",
-                    }
-            else:
-                self._ensure_git_remote_sync(repo_path)
-            
-            # Сохраняем текущую ветку
-            result = subprocess.run(
-                git_cmd("rev-parse", "--abbrev-ref", "HEAD"),
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-            
-            if result.returncode != 0:
-                return {
-                    "success": False,
-                    "message": "❌ Не удалось определить ветку",
-                    "output": result.stderr
-                }
-            
-            branch = result.stdout.strip()
-            
-            # Проверяем наличие локальных изменений
-            status_result = subprocess.run(
-                git_cmd("status", "--porcelain"),
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-            
-            has_local_changes = bool(status_result.stdout.strip())
-            stash_created = False
-            
-            if has_local_changes:
-                logger.info("💾 Обнаружены локальные изменения, сохраняю их...")
-                
-                # Сначала сбрасываем version.py к версии из HEAD (если он изменён)
-                subprocess.run(
-                    git_cmd("checkout", "HEAD", "--", "version.py"),
-                    capture_output=True,
-                    text=True,
-                    timeout=5
-                )
-                
-                # Теперь сохраняем остальные локальные изменения в stash
-                stash_result = subprocess.run(
-                    git_cmd("stash", "push", "-m", "Auto-update: temporary stash"),
-                    capture_output=True,
-                    text=True,
-                    timeout=10
-                )
-                
-                if stash_result.returncode == 0:
-                    stash_created = True
-                    logger.info("✅ Локальные изменения сохранены")
-                else:
-                    logger.warning(f"⚠️ Не удалось создать stash: {stash_result.stderr}")
-            
-            # Перед получением обновлений создаём zip-бэкап репозитория и отправляем админам
-            try:
-                import os
-                import zipfile
-                from datetime import datetime
-
-                timestamp = datetime.now().strftime('%Y%m%d-%H%M%S')
-                backup_name = f"backup-{branch}-{timestamp}.zip"
-                backup_path = Path(backup_name)
-
-                def _should_exclude(p: Path) -> bool:
-                    # Исключаем .git и сам архив
-                    if '.git' in p.parts:
-                        return True
-                    if p == backup_path:
-                        return True
-                    return False
-
-                logger.info(f"📦 Создаю бэкап репозитория: {backup_name}")
-                with zipfile.ZipFile(str(backup_path), 'w', zipfile.ZIP_DEFLATED) as zf:
-                    for root, dirs, files in os.walk('.'):
-                        # Пропускаем .git папку
-                        parts = Path(root).parts
-                        if '.git' in parts:
-                            continue
-                        for file in files:
-                            file_path = Path(root) / file
-                            if _should_exclude(file_path):
-                                continue
-                            try:
-                                zf.write(str(file_path), arcname=str(file_path))
-                            except Exception:
-                                # Игнорируем файлы, которые не удалось заархивировать
-                                logger.debug(f"Не удалось добавить в бэкап: {file_path}")
-
-                # Пытаемся отправить бэкап через notifier (если он есть)
-                backup_send_failed = False
-                strict = os.environ.get('TELEGRAM_STRICT_BACKUP', '') == '1'
-                if self.notifier and Path(backup_path).exists():
-                    for admin_id in BotConfig.ADMIN_IDS():
-                        try:
-                            with open(backup_path, 'rb') as fh:
-                                await self.notifier.bot.send_document(
-                                    admin_id,
-                                    fh,
-                                    caption=f"Бэкап перед обновлением ({branch}) — {timestamp}"
-                                )
-                        except Exception as e:
-                            backup_send_failed = True
-                            logger.warning(f"Не удалось отправить бэкап администратору {admin_id}: {e}")
-
-                if backup_send_failed and strict:
-                    # Удаляем архив и прерываем обновление
-                    try:
-                        backup_path.unlink()
-                    except Exception:
-                        pass
-                    return {
-                        "success": False,
-                        "message": "❌ Не удалось отправить бэкап админам, обновление прервано (strict mode)",
-                        "output": "backup_send_failed"
-                    }
-
-                # Удаляем локальный файл-архив после отправки (если он существует)
+            # Validate the exact fetched commit in an isolated worktree before touching live files.
+            with tempfile.TemporaryDirectory(prefix="starvell-update-") as temp:
+                checkout = str(Path(temp) / "checkout")
+                added = run("worktree", "add", "--detach", checkout, commit)
+                if added.returncode:
+                    return {"success": False, "message": "❌ Не удалось подготовить проверку обновления", "output": added.stderr}
                 try:
-                    if backup_path.exists():
-                        backup_path.unlink()
-                except Exception:
-                    logger.debug("Не удалось удалить временный бэкап-файл")
-
-            except Exception as e:
-                logger.warning(f"Не удалось создать/отправить бэкап: {e}")
-
-            # Получаем список файлов которые будут удалены
-            result = subprocess.run(
-                git_cmd("fetch", "origin", branch),
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
-            
-            if result.returncode != 0:
-                return {
-                    "success": False,
-                    "message": "❌ Ошибка при получении обновлений",
-                    "output": result.stderr
-                }
-            
-            # Проверяем какие файлы будут удалены
-            result = subprocess.run(
-                git_cmd("diff", "--name-status", f"HEAD..origin/{branch}"),
-                capture_output=True,
-                text=True,
-                timeout=10
-            )
-            
-            deleted_files = []
-            modified_files = []
-            added_files = []
-            protected_dirs = ["configs/", "storage/", "logs/", "plugins/", "docs/"]
-            
-            if result.returncode == 0:
-                for line in result.stdout.split('\n'):
-                    if not line.strip():
-                        continue
-                    
-                    parts = line.split('\t', 1)
-                    if len(parts) < 2:
-                        continue
-                    
-                    status = parts[0]
-                    file_path = parts[1]
-                    
-                    if status.startswith('D'):
-                        # Проверяем защищённые папки
-                        if any(file_path.startswith(pdir) for pdir in protected_dirs):
-                            deleted_files.append(file_path)
-                    elif status.startswith('M'):
-                        modified_files.append(file_path)
-                    elif status.startswith('A'):
-                        added_files.append(file_path)
-            
-            # Логируем изменения
-            if modified_files or added_files or deleted_files:
-                logger.info("📝 Изменения в обновлении:")
-                if modified_files:
-                    logger.info(f"  ✏️  Изменено файлов: {len(modified_files)}")
-                    for f in modified_files[:5]:  # Показываем первые 5
-                        logger.info(f"      - {f}")
-                    if len(modified_files) > 5:
-                        logger.info(f"      ... и ещё {len(modified_files) - 5}")
-                
-                if added_files:
-                    logger.info(f"  ➕ Добавлено файлов: {len(added_files)}")
-                    for f in added_files[:5]:
-                        logger.info(f"      - {f}")
-                    if len(added_files) > 5:
-                        logger.info(f"      ... и ещё {len(added_files) - 5}")
-                
-                if deleted_files:
-                    logger.info(f"  🛡️  Защищено от удаления: {len(deleted_files)}")
-                    for f in deleted_files[:5]:
-                        logger.info(f"      - {f}")
-                    if len(deleted_files) > 5:
-                        logger.info(f"      ... и ещё {len(deleted_files) - 5}")
-            
-            # Если есть удаляемые файлы в защищённых папках - восстанавливаем их после merge
-            restore_needed = len(deleted_files) > 0
-            
-            # Выполняем git merge (без удаления защищённых файлов)
-            result = subprocess.run(
-                git_cmd("merge", f"origin/{branch}", "--no-commit", "--no-ff"),
-                capture_output=True,
-                text=True,
-                timeout=30
-            )
-            
-            output = result.stdout + result.stderr
-            
-            # Если есть конфликты или ошибки
-            if result.returncode != 0 and "Already up to date" not in output:
-                # Отменяем merge
-                subprocess.run(git_cmd("merge", "--abort"), capture_output=True)
-                
-                # Восстанавливаем stash если создавали
-                if stash_created:
-                    subprocess.run(git_cmd("stash", "pop"), capture_output=True)
-                    
-                return {
-                    "success": False,
-                    "message": f"❌ Ошибка при обновлении",
-                    "output": output
-                }
-            
-            # Восстанавливаем защищённые файлы
-            if restore_needed and deleted_files:
-                for file_path in deleted_files:
-                    # Восстанавливаем файл из HEAD
-                    restore_result = subprocess.run(
-                        git_cmd("checkout", "HEAD", "--", file_path),
-                        capture_output=True,
-                        text=True,
-                        timeout=5
-                    )
-                    if restore_result.returncode == 0:
-                        logger.info(f"🛡️ Защищён файл: {file_path}")
-            
-            # Завершаем merge
-            if "Already up to date" not in output:
-                commit_result = subprocess.run(
-                    git_cmd("commit", "--no-edit", "-m", "Auto-update: merge with protected files"),
-                    capture_output=True,
-                    text=True,
-                    timeout=10
-                )
-                
-                if commit_result.returncode != 0:
-                    # Если нечего коммитить - это нормально
-                    if "nothing to commit" not in commit_result.stdout:
-                        logger.warning(f"Предупреждение при коммите: {commit_result.stderr}")
-            
-            # Восстанавливаем локальные изменения из stash
-            if stash_created:
-                logger.info("♻️ Восстанавливаю локальные изменения...")
-                stash_pop_result = subprocess.run(
-                    git_cmd("stash", "pop"),
-                    capture_output=True,
-                    text=True,
-                    timeout=10
-                )
-                
-                if stash_pop_result.returncode == 0:
-                    logger.info("✅ Локальные изменения восстановлены")
-                else:
-                    logger.warning(f"⚠️ Не удалось восстановить stash: {stash_pop_result.stderr}")
-            
-            # Проверяем что файлы обновились
-            if "Already up to date" in output or "Already up-to-date" in output:
-                # Восстанавливаем stash если был создан
-                if stash_created:
-                    logger.info("♻️ Восстанавливаю локальные изменения...")
-                    stash_pop_result = subprocess.run(
-                        git_cmd("stash", "pop"),
-                        capture_output=True,
-                        text=True,
-                        timeout=10
-                    )
-                    if stash_pop_result.returncode == 0:
-                        logger.info("✅ Локальные изменения восстановлены")
-                
-                return {
-                    "success": True,
-                    "message": "✅ Уже установлена последняя версия",
-                    "output": output
-                }
-            
-            logger.info("✅ Обновление успешно выполнено!")
-            
-            # Сохраняем старую версию для сообщения
-            old_version = self.current_version
-            
-            # Логируем итоговую статистику изменений
-            total_changes = len(modified_files) + len(added_files)
-            if total_changes > 0:
-                logger.info(f"📊 Итого изменений: {total_changes} файлов")
-                if modified_files:
-                    logger.info(f"   ✏️  Изменено: {len(modified_files)}")
-                if added_files:
-                    logger.info(f"   ➕ Добавлено: {len(added_files)}")
-                if deleted_files:
-                    logger.info(f"   🛡️  Защищено: {len(deleted_files)}")
-            
-            # Формируем сообщение о защищённых файлах
-            protected_msg = ""
-            if restore_needed:
-                protected_msg = f"\n🛡️ Защищено файлов: {len(deleted_files)}"
-            
-            # Информация о восстановленных локальных изменениях
-            local_changes_msg = ""
-            if stash_created:
-                local_changes_msg = "\n♻️ Локальные изменения сохранены"
-            
-            # Перезагружаем version модуль
-            import importlib
-            import version as version_module
-            importlib.reload(version_module)
-            
-            from version import VERSION as NEW_VERSION
-            
-            # Обновляем текущую версию и сбрасываем флаги
-            self.current_version = NEW_VERSION
+                    check = subprocess.run([sys.executable, "-m", "compileall", "-q", "api", "bot", "main.py", "version.py"], cwd=checkout, capture_output=True, text=True, timeout=120)
+                    if check.returncode:
+                        return {"success": False, "message": "❌ Проверка обновления не пройдена", "output": check.stdout + check.stderr}
+                finally:
+                    run("worktree", "remove", "--force", checkout)
+            merged = run("merge", "--ff-only", commit)
+            if merged.returncode:
+                return {"success": False, "message": "❌ Обновление не применено", "output": merged.stdout + merged.stderr}
             self.update_available = False
             self._notification_sent = False
-            
-            return {
-                "success": True,
-                "message": f"✅ Обновление выполнено!\n"
-                          f"Версия: {old_version} → {NEW_VERSION}{protected_msg}{local_changes_msg}",
-                "output": output
-            }
-            
-        except subprocess.TimeoutExpired:
-            return {
-                "success": False,
-                "message": "❌ Таймаут при выполнении git pull",
-                "output": "Превышено время ожидания"
-            }
-        except FileNotFoundError:
-            return {
-                "success": False,
-                "message": "❌ Git не установлен!",
-                "output": "Установите Git: https://git-scm.com/"
-            }
-        except Exception as e:
-            logger.error(f"Ошибка обновления: {e}", exc_info=True)
-            return {
-                "success": False,
-                "message": f"❌ Ошибка: {str(e)}",
-                "output": str(e)
-            }
-    
+            return {"success": True, "message": "✅ Обновление установлено; необходим перезапуск", "output": merged.stdout + merged.stderr}
+        except (OSError, subprocess.TimeoutExpired) as exc:
+            logger.exception("Ошибка обновления")
+            return {"success": False, "message": "❌ Ошибка при обновлении", "output": str(exc)}
+
     def get_status(self) -> dict:
         """
         Получить статус обновлений

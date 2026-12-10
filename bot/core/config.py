@@ -159,7 +159,7 @@ class ConfigManager:
 
         # Удаляем лишние секции (те, которые не описаны в шаблоне)
         for section in list(self._config.sections()):
-            if section not in default:
+            if section not in default and not section.startswith(("AutoDelivery.", "Blacklist.")):
                 del self._config[section]
                 changes_made = True
 
