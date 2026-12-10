@@ -451,12 +451,21 @@ class AutoUpdateService:
             return {"success": True, "message": "✅ Обновление установлено; локальные изменения сохранены", "output": merged.stdout + merged.stderr}
         except (OSError, subprocess.TimeoutExpired) as exc:
             logger.exception("Ошибка обновления")
-            return result("❌ Ошибка при обновлении", str(exc))
+            if stash and updated:
+                try:
+                    rollback = run("reset", "--hard", original)
+                    updated = rollback.returncode != 0
+                except (OSError, subprocess.TimeoutExpired):
+                    logger.exception("Откат обновления не удался; резервная копия находится в Git stash")
+            return result("❌ Ошибка при обновлении; локальные изменения сохранены в Git stash", str(exc))
         finally:
             if stash and not updated:
-                restored = run("stash", "apply", "--index", stash)
-                if restored.returncode:
-                    logger.error("Не удалось восстановить локальные изменения; они сохранены в Git stash %s", stash)
+                try:
+                    restored = run("stash", "apply", "--index", stash)
+                    if restored.returncode:
+                        logger.error("Не удалось восстановить локальные изменения; они сохранены в Git stash %s", stash)
+                except (OSError, subprocess.TimeoutExpired):
+                    logger.exception("Не удалось восстановить локальные изменения; они сохранены в Git stash %s", stash)
 
     def get_status(self) -> dict:
         """
